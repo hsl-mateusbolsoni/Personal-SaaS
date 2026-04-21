@@ -5,6 +5,10 @@ import * as path from 'path';
 const TARGET_URL =
   'https://www.valencia.es/QSIGE/apps/citaprevia/index.html?idioma=ES#!/newAppointment/99';
 
+// Exact values as shown in the form
+const OFICINA = 'PADRON CP - Arzobispo Mayoral - Locales G.T.I.';
+const SERVICIO = 'GESTIÓN TRIBUTARIA INTEGRAL';
+
 export interface AvailableDate {
   date: string;
   label: string;
@@ -41,42 +45,31 @@ export async function crawlAppointmentDates(saveScreenshot = false): Promise<Cra
       timezoneId: 'Europe/Madrid',
     });
 
-    // Intercept API responses to capture date availability data directly
-    const apiDates: string[] = [];
+    // Intercept all JSON responses — QSIGE fetches available dates from a REST endpoint
+    const interceptedDates: AvailableDate[] = [];
     context.on('response', async (response) => {
-      const url = response.url();
-      if (
-        url.includes('citaprevia') ||
-        url.includes('appointment') ||
-        url.includes('availab') ||
-        url.includes('fecha') ||
-        url.includes('cita') ||
-        url.includes('calendario')
-      ) {
-        try {
-          const contentType = response.headers()['content-type'] || '';
-          if (contentType.includes('application/json')) {
-            const body = await response.json().catch(() => null);
-            if (body) {
-              const dates = extractDatesFromApiResponse(body);
-              apiDates.push(...dates);
-            }
-          }
-        } catch {
-          // ignore parse errors from response interception
-        }
+      try {
+        const ct = response.headers()['content-type'] ?? '';
+        if (!ct.includes('application/json')) return;
+        const body = await response.json().catch(() => null);
+        if (!body) return;
+        const found = extractDatesFromApiResponse(body);
+        found.forEach((d) => interceptedDates.push({ date: d, label: d }));
+      } catch {
+        // ignore
       }
     });
 
     const page = await context.newPage();
-
     await page.goto(TARGET_URL, { waitUntil: 'networkidle', timeout: 45000 });
 
-    // Wait for Angular/SPA to bootstrap
-    await page.waitForTimeout(4000);
+    // AngularJS needs a moment to bootstrap and render the form
+    await page.waitForTimeout(3000);
 
-    // Try to advance through the booking flow to reach the calendar
-    await advanceThroughBookingFlow(page);
+    await fillBookingForm(page);
+
+    // Give the calendar time to render after form submission
+    await page.waitForTimeout(3000);
 
     if (saveScreenshot) {
       const screenshotPath = path.resolve(
@@ -87,11 +80,10 @@ export async function crawlAppointmentDates(saveScreenshot = false): Promise<Cra
       result.screenshotPath = screenshotPath;
     }
 
-    // If we captured dates via API interception, use those
-    if (apiDates.length > 0) {
-      result.availableDates = apiDates.map((d) => ({ date: d, label: d }));
+    // Prefer dates captured from the API; fall back to DOM scraping
+    if (interceptedDates.length > 0) {
+      result.availableDates = deduplicateDates(interceptedDates);
     } else {
-      // Fall back to DOM scraping
       result.availableDates = await scrapeCalendarFromDom(page);
     }
 
@@ -105,103 +97,175 @@ export async function crawlAppointmentDates(saveScreenshot = false): Promise<Cra
   return result;
 }
 
-// Walks through the booking wizard steps until a calendar/date picker appears
-async function advanceThroughBookingFlow(page: Page): Promise<void> {
-  // Selectors for "Next" / "Continue" buttons common in Angular booking flows
-  const nextButtonSelectors = [
-    'button[ng-click*="next"]',
-    'button[ng-click*="siguiente"]',
+// ---------------------------------------------------------------------------
+// Booking form interaction
+// ---------------------------------------------------------------------------
+
+async function fillBookingForm(page: Page): Promise<void> {
+  // 1. Select Oficina
+  const oficinaPicked = await selectByText(page, OFICINA, 'oficina');
+  if (!oficinaPicked) {
+    throw new Error(`Could not find or select Oficina: "${OFICINA}"`);
+  }
+
+  // Dependent dropdowns in AngularJS re-render after the first selection
+  await page.waitForTimeout(2000);
+
+  // 2. Select Servicio
+  const servicioPicked = await selectByText(page, SERVICIO, 'servicio');
+  if (!servicioPicked) {
+    throw new Error(`Could not find or select Servicio: "${SERVICIO}"`);
+  }
+
+  await page.waitForTimeout(1000);
+
+  // 3. Submit / advance to the calendar
+  await clickNextButton(page);
+}
+
+/**
+ * Selects an option by its visible text inside any <select> element.
+ * Tries the element whose id/name/ng-model contains `hint` first,
+ * then falls back to whichever select actually contains the target text.
+ *
+ * After selecting, fires a native 'change' event so AngularJS two-way
+ * binding picks up the new value.
+ */
+async function selectByText(page: Page, targetText: string, hint: string): Promise<boolean> {
+  // Collect all <select> elements on the page
+  const selects = await page.$$('select');
+
+  // Prefer a select whose identifying attributes mention the hint
+  const hinted: typeof selects = [];
+  const others: typeof selects = [];
+
+  for (const sel of selects) {
+    const attrs = await page.evaluate((el) => {
+      return [
+        el.id,
+        el.name,
+        el.getAttribute('ng-model') ?? '',
+        el.getAttribute('class') ?? '',
+      ].join(' ').toLowerCase();
+    }, sel);
+
+    (attrs.includes(hint.toLowerCase()) ? hinted : others).push(sel);
+  }
+
+  for (const sel of [...hinted, ...others]) {
+    // Check whether this select contains an option matching the target text
+    const hasOption = await page.evaluate(
+      ([el, text]: [HTMLSelectElement, string]) => {
+        return Array.from(el.options).some(
+          (o: HTMLOptionElement) => o.text.trim() === text || o.text.trim().includes(text)
+        );
+      },
+      [sel, targetText] as [import('playwright').ElementHandle<HTMLSelectElement>, string]
+    );
+
+    if (!hasOption) continue;
+
+    // selectOption matches by label (visible text)
+    await sel.selectOption({ label: targetText }).catch(async () => {
+      // Fallback: partial match — find the value then select by value
+      const value = await page.evaluate(
+        ([el, text]: [HTMLSelectElement, string]) => {
+          const opt = Array.from(el.options).find(
+            (o: HTMLOptionElement) => o.text.trim().includes(text)
+          );
+          return opt?.value ?? null;
+        },
+        [sel, targetText] as [import('playwright').ElementHandle<HTMLSelectElement>, string]
+      );
+      if (value != null) await sel.selectOption(value as string);
+    });
+
+    // Trigger change event so AngularJS $watch picks up the new value
+    await page.evaluate((el) => {
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, sel);
+
+    return true;
+  }
+
+  return false;
+}
+
+async function clickNextButton(page: Page): Promise<void> {
+  const candidates = [
     'button:has-text("Siguiente")',
     'button:has-text("Continuar")',
     'button:has-text("Aceptar")',
+    'button:has-text("Buscar")',
+    'button:has-text("Ver disponibilidad")',
     'input[type="submit"]',
+    'button[type="submit"]',
+    '[ng-click*="next"]',
+    '[ng-click*="siguiente"]',
+    '[ng-click*="buscar"]',
     '.btn-primary',
-    '.btn-next',
   ];
 
-  // Attempt up to 3 "next" clicks to advance past intro/service-selection steps
-  for (let step = 0; step < 3; step++) {
-    const calendarVisible = await isCalendarVisible(page);
-    if (calendarVisible) break;
-
-    for (const selector of nextButtonSelectors) {
-      try {
-        const btn = page.locator(selector).first();
-        const visible = await btn.isVisible({ timeout: 1500 }).catch(() => false);
-        if (visible) {
-          await btn.click();
-          await page.waitForTimeout(2500);
-          break;
-        }
-      } catch {
-        // continue trying other selectors
+  for (const selector of candidates) {
+    try {
+      const btn = page.locator(selector).first();
+      if (await btn.isVisible({ timeout: 1000 }).catch(() => false)) {
+        await btn.click();
+        return;
       }
+    } catch {
+      // try next
     }
   }
 }
 
-async function isCalendarVisible(page: Page): Promise<boolean> {
-  const calendarSelectors = [
-    '.calendar',
-    '[class*="calendar"]',
-    '[class*="datepicker"]',
-    '.ui-datepicker',
-    'table.month',
-    '[ng-model*="date"]',
-    '[ng-model*="fecha"]',
-  ];
-
-  for (const sel of calendarSelectors) {
-    const el = page.locator(sel).first();
-    if (await el.isVisible({ timeout: 500 }).catch(() => false)) return true;
-  }
-  return false;
-}
+// ---------------------------------------------------------------------------
+// Calendar scraping
+// ---------------------------------------------------------------------------
 
 async function scrapeCalendarFromDom(page: Page): Promise<AvailableDate[]> {
-  const dates: AvailableDate[] = [];
-
-  // Ordered list of selector strategies (most specific → most generic)
+  // Strategies ordered from most specific to most generic.
+  // Each entry describes how to find *available* day cells and read their date.
   const strategies: Array<{
     available: string;
-    dateAttr: string[];
-    labelAttr: string[];
+    dateAttrs: string[];
+    labelAttrs: string[];
   }> = [
-    // Angular Material datepicker
-    {
-      available: '.mat-calendar-body-cell:not(.mat-calendar-body-disabled)',
-      dateAttr: ['data-mat-row', 'aria-label'],
-      labelAttr: ['aria-label'],
-    },
-    // Bootstrap / jQuery UI datepicker
-    {
-      available: 'td.day:not(.disabled):not(.old):not(.new)',
-      dateAttr: ['data-date', 'data-value'],
-      labelAttr: ['title', 'aria-label'],
-    },
-    // Angular UI Bootstrap
+    // AngularJS UI-Bootstrap datepicker (uib-datepicker)
     {
       available: '.uib-day button:not([disabled])',
-      dateAttr: ['id'],
-      labelAttr: ['aria-label'],
+      dateAttrs: ['id'],
+      labelAttrs: ['aria-label'],
+    },
+    // Bootstrap 3 datepicker
+    {
+      available: 'td.day:not(.disabled):not(.old):not(.new)',
+      dateAttrs: ['data-date', 'data-value'],
+      labelAttrs: ['title', 'aria-label'],
+    },
+    // QSIGE-specific class names seen in similar deployments
+    {
+      available: '.dia-disponible, .disponible, .day-available, [class*="disponible"]',
+      dateAttrs: ['data-fecha', 'data-date', 'data-day', 'id'],
+      labelAttrs: ['title', 'aria-label'],
+    },
+    // Angular Material
+    {
+      available: '.mat-calendar-body-cell:not(.mat-calendar-body-disabled)',
+      dateAttrs: ['data-mat-row', 'aria-label'],
+      labelAttrs: ['aria-label'],
     },
     // FullCalendar
     {
       available: 'td.fc-day:not(.fc-past):not(.fc-other-month)',
-      dateAttr: ['data-date'],
-      labelAttr: ['data-date'],
+      dateAttrs: ['data-date'],
+      labelAttrs: ['data-date'],
     },
-    // QSIGE-specific patterns
+    // Generic fallback: any enabled button inside a table
     {
-      available: '[class*="disponible"], [class*="available"], .day-available',
-      dateAttr: ['data-date', 'data-day', 'id'],
-      labelAttr: ['title', 'aria-label'],
-    },
-    // Generic enabled day table cells
-    {
-      available: 'table td:not([class*="disab"]):not([class*="bloq"]):not([class*="past"]) > button',
-      dateAttr: ['value', 'data-date'],
-      labelAttr: ['aria-label', 'title'],
+      available: 'table td:not([class*="disab"]):not([class*="bloq"]):not([class*="past"]) button:not([disabled])',
+      dateAttrs: ['value', 'data-date', 'id'],
+      labelAttrs: ['aria-label', 'title'],
     },
   ];
 
@@ -209,24 +273,25 @@ async function scrapeCalendarFromDom(page: Page): Promise<AvailableDate[]> {
     const elements = await page.$$(strategy.available);
     if (elements.length === 0) continue;
 
+    const dates: AvailableDate[] = [];
+
     for (const el of elements) {
       let date = '';
       let label = '';
 
-      for (const attr of strategy.dateAttr) {
+      for (const attr of strategy.dateAttrs) {
         const val = await el.getAttribute(attr).catch(() => null);
-        if (val) { date = val; break; }
+        if (val?.trim()) { date = val.trim(); break; }
       }
-
-      for (const attr of strategy.labelAttr) {
+      for (const attr of strategy.labelAttrs) {
         const val = await el.getAttribute(attr).catch(() => null);
-        if (val) { label = val; break; }
+        if (val?.trim()) { label = val.trim(); break; }
       }
 
       if (!date && !label) {
-        const text = await el.textContent().catch(() => '');
-        date = text?.trim() ?? '';
-        label = date;
+        const text = (await el.textContent().catch(() => ''))?.trim() ?? '';
+        date = text;
+        label = text;
       }
 
       if (date || label) {
@@ -234,27 +299,39 @@ async function scrapeCalendarFromDom(page: Page): Promise<AvailableDate[]> {
       }
     }
 
-    if (dates.length > 0) break;
+    if (dates.length > 0) return dates;
   }
 
-  return dates;
+  return [];
 }
 
-// Recursively walk a JSON API response looking for date strings
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
 function extractDatesFromApiResponse(obj: unknown, found: string[] = []): string[] {
   if (typeof obj === 'string') {
-    // ISO date pattern or dd/mm/yyyy
+    // ISO 8601 dates or dd/mm/yyyy
     if (/^\d{4}-\d{2}-\d{2}/.test(obj) || /^\d{2}\/\d{2}\/\d{4}$/.test(obj)) {
       found.push(obj);
     }
   } else if (Array.isArray(obj)) {
     obj.forEach((item) => extractDatesFromApiResponse(item, found));
-  } else if (obj && typeof obj === 'object') {
+  } else if (obj !== null && typeof obj === 'object') {
     for (const val of Object.values(obj)) {
       extractDatesFromApiResponse(val, found);
     }
   }
   return found;
+}
+
+function deduplicateDates(dates: AvailableDate[]): AvailableDate[] {
+  const seen = new Set<string>();
+  return dates.filter(({ date }) => {
+    if (seen.has(date)) return false;
+    seen.add(date);
+    return true;
+  });
 }
 
 export function saveResult(result: CrawlResult): string {
