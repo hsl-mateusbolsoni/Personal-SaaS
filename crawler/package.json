@@ -1,0 +1,22 @@
+{
+  "name": "appointment-crawler",
+  "version": "1.0.0",
+  "description": "Hourly crawler for Valencia appointment availability",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "crawl-once": "tsx src/index.ts --once",
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "node-cron": "^3.0.3",
+    "playwright": "^1.52.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/node-cron": "^3.0.11",
+    "tsx": "^4.19.4",
+    "typescript": "^5.9.2"
+  }
+}
